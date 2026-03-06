@@ -1,0 +1,9 @@
+.env
+reports/
+__pycache__/
+*.pyc
+.venv/
+venv/
+anthropic-skills/
+awesome-claude-skills/
+skills_server.py
