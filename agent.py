@@ -118,10 +118,13 @@ class ResearchState(TypedDict):
     data_gaps: list[str]                 # D: gaps identified by ANALYST
     user_context: str                    # D: optional extra context from user
     chart_paths: list[str]               # A: PNG chart file paths
+    chart_urls: list[str]               # A: Supabase Storage public URLs for charts
     executive_summary: str               # Audio: spoken summary text
     audio_path: str                      # Audio: path to generated WAV file
+    audio_url: str                       # Audio: Supabase Storage public URL
     report: str
     report_path: str
+    pdf_url: str                         # Supabase Storage public URL for PDF
     status: str
     error: Optional[str]
 
@@ -137,6 +140,51 @@ def _fail(state: ResearchState, message: str) -> ResearchState:
     """Return an updated state marked as failed with a descriptive message."""
     logger.error(message)
     return {**state, "error": message, "status": "failed"}  # type: ignore[return-value]
+
+
+def _supabase_upload(
+    bucket: str,
+    remote_path: str,
+    data: bytes,
+    content_type: str,
+) -> str:
+    """Upload bytes to a Supabase Storage bucket and return the public URL.
+
+    Creates a fresh Supabase client per call so the helper is usable from
+    any node without sharing state.  Returns an empty string and logs a
+    warning when credentials are missing or the upload fails — callers
+    should treat a blank URL as "upload skipped" and continue normally.
+
+    The bucket must already exist in the Supabase project (create it in the
+    dashboard: Storage → New bucket → set Public).
+
+    Args:
+        bucket: Bucket name (e.g. ``"reports"``, ``"charts"``, ``"audio"``).
+        remote_path: Path inside the bucket (e.g. ``"report_abc123.pdf"``).
+        data: Raw file bytes to upload.
+        content_type: MIME type (e.g. ``"application/pdf"``, ``"image/png"``).
+
+    Returns:
+        Public URL string, or ``""`` on failure.
+    """
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return ""
+    try:
+        sb: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        sb.storage.from_(bucket).upload(
+            path=remote_path,
+            file=data,
+            file_options={"content-type": content_type, "upsert": "true"},
+        )
+        url: str = sb.storage.from_(bucket).get_public_url(remote_path)
+        logger.info("_supabase_upload: uploaded %s/%s → %s", bucket, remote_path, url)
+        return url
+    except Exception as exc:
+        logger.warning(
+            "_supabase_upload: failed to upload %s/%s (non-fatal): %s",
+            bucket, remote_path, exc,
+        )
+        return ""
 
 
 def _score_url(url: str) -> int:
@@ -637,11 +685,18 @@ def visualizer_node(state: ResearchState) -> ResearchState:
         logger.warning("[VISUALIZER] Chart spec extraction failed (non-fatal): %s", exc)
 
     chart_paths: list[str] = []
+    chart_urls: list[str] = []
     for spec in chart_specs[:4]:
-        out_path = str(CHARTS_DIR / f"chart_{uuid.uuid4().hex[:8]}.png")
+        chart_name = f"chart_{uuid.uuid4().hex[:8]}.png"
+        out_path = str(CHARTS_DIR / chart_name)
         if _generate_chart(spec, out_path):
             chart_paths.append(out_path)
             logger.info("[VISUALIZER] Chart saved: %s", out_path)
+            with open(out_path, "rb") as fh:
+                chart_data = fh.read()
+            url = _supabase_upload("charts", chart_name, chart_data, "image/png")
+            if url:
+                chart_urls.append(url)
 
     logger.info("[VISUALIZER] Generated %d / %d charts.", len(chart_paths), len(chart_specs))
 
@@ -649,12 +704,17 @@ def visualizer_node(state: ResearchState) -> ResearchState:
         langfuse_trace(
             step_name="VISUALIZER",
             input={"specs_requested": len(chart_specs)},
-            output={"charts_generated": len(chart_paths)},
+            output={"charts_generated": len(chart_paths), "chart_urls": chart_urls},
         )
     except RuntimeError as exc:
         logger.warning("[VISUALIZER] Langfuse trace skipped (non-fatal): %s", exc)
 
-    return {**state, "chart_paths": chart_paths, "status": "visualization_complete"}  # type: ignore[return-value]
+    return {  # type: ignore[return-value]
+        **state,
+        "chart_paths": chart_paths,
+        "chart_urls": chart_urls,
+        "status": "visualization_complete",
+    }
 
 
 # ── Node 6: WRITER ────────────────────────────────────────────────────────────
@@ -735,11 +795,24 @@ def writer_node(state: ResearchState) -> ResearchState:
 
     logger.info("[WRITER] PDF saved: %s", report_path)
 
+    # Upload PDF to Supabase Storage for cloud persistence
+    pdf_url = ""
+    try:
+        with open(report_path, "rb") as fh:
+            pdf_bytes = fh.read()
+        pdf_url = _supabase_upload("reports", report_filename, pdf_bytes, "application/pdf")
+    except Exception as exc:
+        logger.warning("[WRITER] PDF upload to Supabase Storage failed (non-fatal): %s", exc)
+
     try:
         langfuse_trace(
             step_name="WRITER",
             input={"query": query, "source_count": len(source_urls)},
-            output={"report_char_count": len(report_text), "pdf_path": report_path},
+            output={
+                "report_char_count": len(report_text),
+                "pdf_path": report_path,
+                "pdf_url": pdf_url,
+            },
         )
     except RuntimeError as exc:
         logger.warning("[WRITER] Langfuse trace skipped (non-fatal): %s", exc)
@@ -748,6 +821,7 @@ def writer_node(state: ResearchState) -> ResearchState:
         **state,
         "report": report_text,
         "report_path": report_path,
+        "pdf_url": pdf_url,
         "status": "writing_complete",
     }
 
@@ -1057,6 +1131,9 @@ def storage_node(state: ResearchState) -> ResearchState:
         "source_urls": source_urls,
         "report_text": state["report"],
         "pdf_path": state.get("report_path", ""),
+        "pdf_url": state.get("pdf_url", ""),
+        "audio_url": state.get("audio_url", ""),
+        "chart_urls": state.get("chart_urls", []),
         "status": "complete",
     }
 
@@ -1148,6 +1225,7 @@ def audio_node(state: ResearchState) -> ResearchState:
 
     # ── Step 2: Generate WAV via Gemini TTS REST API ──────────────────────────
     audio_path = ""
+    audio_url = ""
     wav_bytes = b""
     if not GEMINI_API_KEY:
         logger.warning("[AUDIO] GEMINI_API_KEY not set — skipping TTS.")
@@ -1159,9 +1237,9 @@ def audio_node(state: ResearchState) -> ResearchState:
             audio_path = str(AUDIO_DIR / audio_filename)
             with open(audio_path, "wb") as fh:
                 fh.write(wav_bytes)
-            logger.info(
-                "[AUDIO] WAV saved: %s (%d bytes)", audio_path, len(wav_bytes)
-            )
+            logger.info("[AUDIO] WAV saved: %s (%d bytes)", audio_path, len(wav_bytes))
+            # Upload to Supabase Storage for cloud persistence
+            audio_url = _supabase_upload("audio", audio_filename, wav_bytes, "audio/wav")
         except Exception as exc:
             logger.warning("[AUDIO] TTS generation failed (non-fatal): %s", exc)
             audio_path = ""
@@ -1191,6 +1269,7 @@ def audio_node(state: ResearchState) -> ResearchState:
             input={"query": query, "summary_chars": len(executive_summary)},
             output={
                 "audio_path": audio_path,
+                "audio_url": audio_url,
                 "audio_bytes": len(wav_bytes),
                 "telegram_sent": bool(audio_path),
             },
@@ -1202,6 +1281,7 @@ def audio_node(state: ResearchState) -> ResearchState:
         **state,
         "executive_summary": executive_summary,
         "audio_path": audio_path,
+        "audio_url": audio_url,
         "status": "audio_complete",
     }
 
@@ -1300,10 +1380,13 @@ def run_agent(
         "data_gaps": [],
         "user_context": user_context.strip(),
         "chart_paths": [],
+        "chart_urls": [],
         "executive_summary": "",
         "audio_path": "",
+        "audio_url": "",
         "report": "",
         "report_path": "",
+        "pdf_url": "",
         "status": "starting",
         "error": None,
     }

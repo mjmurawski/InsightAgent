@@ -472,36 +472,48 @@ def main() -> None:
 
             # ── A: Charts ─────────────────────────────────────────────────
             chart_paths: list[str] = final_state.get("chart_paths", [])
-            if chart_paths:
-                st.markdown("### 📊 Wizualizacje danych (A)")
-                chart_cols = st.columns(min(len(chart_paths), 2))
-                for i, cp in enumerate(chart_paths):
-                    if Path(cp).exists():
-                        with chart_cols[i % 2]:
-                            st.image(cp, use_container_width=True)
+            chart_urls: list[str] = final_state.get("chart_urls", [])
+            # Prefer local files; fall back to Supabase Storage URLs
+            chart_sources = [
+                cp for cp in chart_paths if Path(cp).exists()
+            ] or chart_urls
+            if chart_sources:
+                st.markdown("### 📊 Wizualizacje danych")
+                chart_cols = st.columns(min(len(chart_sources), 2))
+                for i, src in enumerate(chart_sources):
+                    with chart_cols[i % 2]:
+                        st.image(src, use_container_width=True)
                 st.divider()
 
             # ── Audio Executive Summary ───────────────────────────────────
             audio_path: str = final_state.get("audio_path", "")
+            audio_url: str = final_state.get("audio_url", "")
             executive_summary: str = final_state.get("executive_summary", "")
-            if audio_path and Path(audio_path).exists():
+            has_local_audio = audio_path and Path(audio_path).exists()
+
+            if has_local_audio or audio_url or executive_summary:
                 st.markdown("### 🔊 Executive Summary — Audio")
+
+            if has_local_audio:
                 with open(audio_path, "rb") as _af:
-                    st.audio(_af.read(), format="audio/wav")
-                with open(audio_path, "rb") as _af:
-                    st.download_button(
-                        label="📥 Pobierz audio WAV",
-                        data=_af.read(),
-                        file_name=Path(audio_path).name,
-                        mime="audio/wav",
-                    )
-                if executive_summary:
-                    with st.expander("📄 Tekst Executive Summary", expanded=False):
-                        st.markdown(executive_summary)
-                st.divider()
-            elif executive_summary:
-                st.markdown("### 📄 Executive Summary")
-                st.info(executive_summary)
+                    wav_data = _af.read()
+                st.audio(wav_data, format="audio/wav")
+                st.download_button(
+                    label="📥 Pobierz audio WAV",
+                    data=wav_data,
+                    file_name=Path(audio_path).name,
+                    mime="audio/wav",
+                )
+            elif audio_url:
+                # Cloud deployment: local file gone — link to Supabase Storage
+                st.audio(audio_url)
+                st.markdown(f"[📥 Pobierz audio WAV]({audio_url})")
+
+            if executive_summary:
+                with st.expander("📄 Tekst Executive Summary", expanded=not has_local_audio and not audio_url):
+                    st.markdown(executive_summary)
+
+            if has_local_audio or audio_url or executive_summary:
                 st.divider()
 
             # ── Report ────────────────────────────────────────────────────
@@ -517,6 +529,7 @@ def main() -> None:
 
             # ── PDF download ──────────────────────────────────────────────
             report_path: str = final_state.get("report_path", "")
+            pdf_url: str = final_state.get("pdf_url", "")
             pdf_file = Path(report_path) if report_path else None
 
             if pdf_file and pdf_file.exists():
@@ -529,11 +542,17 @@ def main() -> None:
                     mime="application/pdf",
                     type="primary",
                 )
-            else:
-                st.info(
-                    "PDF file path not found. Check that the `reports/` directory "
-                    "is writable and FPDF2 is installed."
+            elif pdf_url:
+                # Cloud deployment: local file gone — link to Supabase Storage
+                st.markdown(
+                    f'<a href="{pdf_url}" target="_blank" style="'
+                    "display:inline-block;padding:0.5rem 1.2rem;"
+                    "background:#6366f1;color:white;border-radius:0.4rem;"
+                    'text-decoration:none;font-weight:600;">📥 Pobierz raport PDF</a>',
+                    unsafe_allow_html=True,
                 )
+            else:
+                st.info("PDF zostanie wygenerowany po zakończeniu badania.")
 
             # ── Debug state viewer ────────────────────────────────────────
             with st.expander("🔍 Raw Agent State (debug)", expanded=False):
