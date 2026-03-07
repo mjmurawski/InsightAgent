@@ -1124,27 +1124,47 @@ def storage_node(state: ResearchState) -> ResearchState:
     source_urls: list[str] = list(
         {r["url"] for r in state["search_results"] if r.get("url")}
     )
-    record: dict[str, Any] = {
+    # Base record — columns that must exist in the table
+    base_record: dict[str, Any] = {
         "query": state["query"],
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "subtask_count": len(state["subtasks"]),
         "source_urls": source_urls,
         "report_text": state["report"],
         "pdf_path": state.get("report_path", ""),
+        "status": "complete",
+    }
+    # Extended record — requires columns added via ALTER TABLE migration
+    extended_record: dict[str, Any] = {
+        **base_record,
         "pdf_url": state.get("pdf_url", ""),
         "audio_url": state.get("audio_url", ""),
         "chart_urls": state.get("chart_urls", []),
-        "status": "complete",
     }
 
-    try:
-        supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-        db_response = supabase.table("research_reports").insert(record).execute()
-    except Exception as exc:
-        return _fail(
-            state,
-            f"[STORAGE] Supabase insert failed: {type(exc).__name__}: {exc}",
-        )
+    supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+    db_response = None
+
+    # Try with extended columns first; fall back to base schema if columns missing
+    for record in (extended_record, base_record):
+        try:
+            db_response = supabase.table("research_reports").insert(record).execute()
+            break
+        except Exception as exc:
+            err_str = str(exc)
+            if "PGRST204" in err_str or "schema cache" in err_str or "column" in err_str.lower():
+                # Column not found — retry with base record only
+                logger.warning(
+                    "[STORAGE] Extended columns not in schema, retrying with base record. (%s)", exc
+                )
+                if record is base_record:
+                    # Both attempts failed
+                    return _fail(state, f"[STORAGE] Supabase insert failed: {type(exc).__name__}: {exc}")
+            else:
+                return _fail(state, f"[STORAGE] Supabase insert failed: {type(exc).__name__}: {exc}")
+
+    if db_response is None:
+        return _fail(state, "[STORAGE] Supabase insert produced no response.")
 
     stored_rows: list[dict[str, Any]] = db_response.data or []
     record_id: str = str(stored_rows[0].get("id", "unknown")) if stored_rows else "unknown"
